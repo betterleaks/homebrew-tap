@@ -1,0 +1,100 @@
+name: Update Betterleaks cask
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Exact v2 tag (e.g. v2.0.2), even if marked prerelease. Leave blank for latest stable."
+        type: string
+        required: false
+  schedule:
+    - cron: "17,47 * * * *"
+
+permissions: {}
+
+concurrency:
+  group: update-betterleaks-cask
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      UPSTREAM: betterleaks/betterleaks
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Select a stable v2 tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          tags=""
+          if [[ -z "$REQUESTED_TAG" ]]; then
+            tags=$(gh api --paginate "repos/$UPSTREAM/releases?per_page=100" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          fi
+          ruby scripts/update_cask.rb select <<< "$tags" >> "$GITHUB_OUTPUT"
+
+      - name: Check upstream ancestry and download signed checksums
+        if: steps.release.outputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        shell: bash
+        run: |
+          sha=$(gh api "repos/$UPSTREAM/commits/refs%2Ftags%2F$TAG" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$UPSTREAM/compare/$sha...main" --jq .status | grep -Ex 'ahead|identical'
+          gh release download "$TAG" --repo "$UPSTREAM" --dir "$RUNNER_TEMP" \
+            --pattern checksums.txt --pattern checksums.txt.sigstore.json
+
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        if: steps.release.outputs.tag
+        with:
+          cosign-release: "v3.0.6"
+
+      - name: Verify the checksum manifest
+        if: steps.release.outputs.tag
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          cosign verify-blob --bundle checksums.txt.sigstore.json \
+            --certificate-identity "https://github.com/$UPSTREAM/.github/workflows/release.yml@refs/tags/$TAG" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            checksums.txt
+
+      - name: Update and validate the unversioned cask
+        if: steps.release.outputs.tag
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          ruby scripts/update_cask.rb render "$TAG" "$RUNNER_TEMP/checksums.txt"
+          ruby -c Casks/betterleaks.rb
+          if command -v brew >/dev/null; then
+            # Keep the original GoReleaser layout and zap comment.
+            brew style --except-cops=Cask/StanzaOrder,Cask/StanzaGrouping,Cask/ZapNotRequired,Layout/EmptyLinesAroundBlockBody Casks/betterleaks.rb
+          fi
+
+      - name: Push only a changed cask
+        if: steps.release.outputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          if git diff --quiet -- Casks/betterleaks.rb; then
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update Betterleaks cask to $TAG" -- Casks/betterleaks.rb
+          git -c credential.helper='!gh auth git-credential' push origin HEAD:main
