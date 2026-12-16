@@ -1,10 +1,10 @@
-name: Update Betterleaks cask
+name: Update Betterleaks casks
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Exact v2 tag (e.g. v2.0.2), even if marked prerelease. Leave blank for latest stable."
+        description: "Exact v1 or v2 tag (e.g. v1.10.1 or v2.0.2). Leave blank to check both stable lines."
         type: string
         required: false
   schedule:
@@ -20,17 +20,24 @@ jobs:
   update:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    strategy:
+      # Check out main again after each push. A failed update must not block the other cask.
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        line: [v2, v1]
     permissions:
       contents: write
     env:
       UPSTREAM: betterleaks/betterleaks
+      RELEASE_LINE: ${{ matrix.line }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: main
           persist-credentials: false
 
-      - name: Select a stable v2 tag
+      - name: Select a release for this cask
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -45,15 +52,18 @@ jobs:
           ruby scripts/update_cask.rb select <<< "$tags" >> "$GITHUB_OUTPUT"
 
       - name: Check upstream ancestry and download signed checksums
+        id: upstream
         if: steps.release.outputs.tag
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag }}
+          BRANCH: ${{ steps.release.outputs.branch }}
         shell: bash
         run: |
           sha=$(gh api "repos/$UPSTREAM/commits/refs%2Ftags%2F$TAG" --jq .sha)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          gh api "repos/$UPSTREAM/compare/$sha...main" --jq .status | grep -Ex 'ahead|identical'
+          gh api "repos/$UPSTREAM/compare/$sha...$BRANCH" --jq .status | grep -Ex 'ahead|identical'
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
           gh release download "$TAG" --repo "$UPSTREAM" --dir "$RUNNER_TEMP" \
             --pattern checksums.txt --pattern checksums.txt.sigstore.json
 
@@ -66,23 +76,26 @@ jobs:
         if: steps.release.outputs.tag
         env:
           TAG: ${{ steps.release.outputs.tag }}
+          SHA: ${{ steps.upstream.outputs.sha }}
         working-directory: ${{ runner.temp }}
         run: |
           cosign verify-blob --bundle checksums.txt.sigstore.json \
             --certificate-identity "https://github.com/$UPSTREAM/.github/workflows/release.yml@refs/tags/$TAG" \
+            --certificate-github-workflow-sha "$SHA" \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
             checksums.txt
 
-      - name: Update and validate the unversioned cask
+      - name: Update and validate the selected cask
         if: steps.release.outputs.tag
         env:
           TAG: ${{ steps.release.outputs.tag }}
+          CASK: ${{ steps.release.outputs.cask }}
         run: |
           ruby scripts/update_cask.rb render "$TAG" "$RUNNER_TEMP/checksums.txt"
-          ruby -c Casks/betterleaks.rb
+          ruby -c "$CASK"
           if command -v brew >/dev/null; then
             # Keep the original GoReleaser layout and zap comment.
-            brew style --except-cops=Cask/StanzaOrder,Cask/StanzaGrouping,Cask/ZapNotRequired,Layout/EmptyLinesAroundBlockBody Casks/betterleaks.rb
+            brew style --except-cops=Cask/StanzaOrder,Cask/StanzaGrouping,Cask/ZapNotRequired,Layout/EmptyLinesAroundBlockBody "$CASK"
           fi
 
       - name: Push only a changed cask
@@ -90,11 +103,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag }}
+          CASK: ${{ steps.release.outputs.cask }}
         run: |
-          if git diff --quiet -- Casks/betterleaks.rb; then
+          if git diff --quiet -- "$CASK"; then
             exit 0
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m "Update Betterleaks cask to $TAG" -- Casks/betterleaks.rb
+          git commit -m "Update Betterleaks cask to $TAG" -- "$CASK"
           git -c credential.helper='!gh auth git-credential' push origin HEAD:main
